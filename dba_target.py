@@ -1,0 +1,149 @@
+import argparse
+import logging
+import os
+
+import math
+import numpy as np
+import torch
+from matplotlib import pyplot as plt
+from sklearn.metrics import average_precision_score
+from torch import optim
+
+from configs import load_yaml, merge_arg
+from models.VFL_models import SubModel, Classifier
+from utils import setup_seed, get_dataloader, get_dataloader_missing, get_dataloader_target
+import pandas as pd
+
+def save_lists_to_excel(list1, filename):
+    # 创建一个字典，其中键是列名，值是列表中的数据
+    data = {'result': list1}
+
+    # 使用 Pandas 创建一个数据帧(dataframe)
+    df = pd.DataFrame(data)
+
+    # 将数据帧写入 Excel 文件
+    df.to_excel(filename, index=False)
+
+def parse_args():
+    parser=argparse.ArgumentParser(description='Train a detector')
+    parser.add_argument('--config',type=str,default='configs/dba_target.yaml',help='path to the config file')
+    parser.add_argument('--output_dir',type=str,help='path to the output directory')
+    parser.add_argument('--batch_size',type=int,help='batch size')
+    parser.add_argument('--epochs',type=int,help='number of epochs')
+    parser.add_argument('--lr',type=float,help='learning rate')
+    parser.add_argument('--seed',type=int,help='random seed')
+    parser.add_argument('--dataset',choices=['mnist','cifar100','cifar10'],type=str,help='dataset')
+    parser.add_argument('--log_small_epochs',type=int,help='log small epochs')
+    parser.add_argument('--rate',type=float,help='rate')
+    args=parser.parse_args()
+    return args
+
+def compute_mAP(y_true, y_pred, n_classes):
+    average_precisions = []
+
+    for class_idx in range(n_classes):
+        y_true_class = (y_true == class_idx).astype(int)
+        y_pred_class = (y_pred == class_idx).astype(int)
+
+        average_precision = average_precision_score(y_true_class, y_pred_class)
+        average_precisions.append(average_precision)
+
+    mAP = sum(average_precisions) / n_classes
+    return mAP
+
+def main():
+    device=torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+    args=parse_args()
+    config=load_yaml(args.config)
+    args=merge_arg(args,config)
+    output_dir=args.output_dir
+    log_dir=os.path.join(output_dir,'logs')
+    os.makedirs(log_dir,exist_ok=True)
+    args_save_path=os.path.join(log_dir,'args.log')
+    logging.basicConfig(filename=os.path.join(log_dir, 'VFL.log'), level=logging.INFO,
+                        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', datefmt='%m/%d/%Y %H:%M:%S')
+    args_dict = vars(args)
+    with open(args_save_path, 'w') as f:
+        for k, v in args_dict.items():
+            f.write(f'{k}: {v}\n')
+    setup_seed(args.seed)
+    train_data,test_data=get_dataloader_target(args.dataset,args.batch_size,args.rate)
+    if args.dataset == 'mnist':
+        num_channels = 1
+        num_labels = 10
+    elif args.dataset == 'cifar100':
+        num_channels = 3
+        num_labels = 100
+    elif args.dataset == 'cifar10':
+        num_channels = 3
+        num_labels = 10
+    elif args.dataset == 'fmnist':
+        num_channels = 1
+        num_labels = 10
+    else:
+        raise NotImplementedError
+    sub_model_1=SubModel(num_channels).to(device)
+    sub_model_2=SubModel(num_channels).to(device)
+    classifier=Classifier(2*2048,num_labels).to(device)
+    optimizer1 = optim.Adam([{"params": sub_model_1.parameters()}, {"params": classifier.parameters()}],
+                            lr=args.lr)
+    optimizer2 = optim.Adam(sub_model_2.parameters(), lr=args.lr)
+    start_epoch=1
+    results=[]
+    for epoch in range(start_epoch,args.epochs+1):
+        small_epoch = 1
+        all_loss=0
+        all_acc=0
+        for data,label in train_data:
+            sub_model_1.train()
+            sub_model_2.train()
+            classifier.train()
+            data=data.to(device)
+            label=label.to(device)
+            optimizer1.zero_grad()
+            optimizer2.zero_grad()
+            sub_data_1=data[:,:,0:16,:]
+            sub_data_2=data[:,:,16:32,:]
+            sub_feature_1=sub_model_1(sub_data_1).view(label.shape[0],-1)
+            sub_feature_2=sub_model_2(sub_data_2).view(label.shape[0],-1)
+            feature=torch.cat((sub_feature_1,sub_feature_2),dim=1)
+            classes=classifier(feature)
+            loss=torch.nn.functional.cross_entropy(classes,label).div(math.log(2))
+            acc=(classes.argmax(dim=1)==label).float().mean()
+            all_loss+=loss.item()
+            all_acc+=acc.item()
+            if small_epoch%args.log_small_epochs==0:
+                logging.info('Epoch: {}-train, Processing: {}/{}, Loss: {:.4f}, Acc: {:.4f}'.format(epoch,small_epoch*args.batch_size,len(train_data)*args.batch_size,all_loss/args.log_small_epochs,all_acc/args.log_small_epochs))
+                all_loss=0
+                all_acc=0
+            loss.backward()
+            optimizer1.step()
+            optimizer2.step()
+            small_epoch+=1
+
+        success=0
+        total=0
+        for data,label in test_data:
+            sub_model_1.eval()
+            sub_model_2.eval()
+            classifier.eval()
+            data=data.to(device)
+            label=label.to(device)
+            sub_data_1=data[:,:,0:16,:]
+            sub_data_2=data[:,:,16:32,:]
+            sub_feature_1=sub_model_1(sub_data_1).view(label.shape[0],-1)
+            sub_feature_2=sub_model_2(sub_data_2).view(label.shape[0],-1)
+            feature=torch.cat((sub_feature_1,sub_feature_2),dim=1)
+            classes=classifier(feature)
+            classes=classes.argmax(dim=1).cpu().numpy()
+            true=label.cpu().numpy()
+            success+=np.sum((classes == 0) & (true != 0))
+            total+=np.sum(true != 0)
+        results.append(success/total)
+    save_lists_to_excel(results,os.path.join(log_dir,'result.xlsx'))
+
+
+
+
+if __name__ == '__main__':
+    main()
